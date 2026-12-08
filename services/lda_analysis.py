@@ -1,9 +1,11 @@
 
+import os
 from functools import lru_cache
 
 from gensim.models import CoherenceModel
-from sentence_transformers import SentenceTransformer, util
 from scipy.optimize import linear_sum_assignment
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
 from services.text_preprocessing import preprocess_reviews_for_topics
 from services.word_analysis import get_word_frequencies
@@ -18,6 +20,8 @@ MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 
 SIMILARITY_THRESHOLD = 0.28
 MAX_REASSIGNMENT_GAP = 0.08
+TFIDF_SIMILARITY_THRESHOLD = 0.05
+TFIDF_MAX_REASSIGNMENT_GAP = 0.05
 
 REPRESENTATIVE_REVIEW_COUNT = 3
 MAX_REVIEW_CHARS = 300
@@ -105,21 +109,27 @@ TOPIC_CATEGORIES = {
 @lru_cache(maxsize=1)
 def get_topic_naming_resources():
     """
-    Load Sentence Transformer once and cache
-    the embeddings of predefined topic categories.
+    Load Sentence Transformer once when available (non-serverless),
+    otherwise return None to fall back to lightweight TF-IDF similarity.
     """
-    model = SentenceTransformer(MODEL_NAME)
-
     labels = list(TOPIC_CATEGORIES.keys())
     descriptions = list(TOPIC_CATEGORIES.values())
 
-    category_embeddings = model.encode(
-        descriptions,
-        convert_to_tensor=True,
-        normalize_embeddings=True
-    )
+    if os.getenv("VERCEL"):
+        return None, None, labels, descriptions, None
 
-    return model, labels, category_embeddings
+    try:
+        from sentence_transformers import SentenceTransformer, util
+
+        model = SentenceTransformer(MODEL_NAME)
+        category_embeddings = model.encode(
+            descriptions,
+            convert_to_tensor=True,
+            normalize_embeddings=True
+        )
+        return model, util, labels, descriptions, category_embeddings
+    except Exception:
+        return None, None, labels, descriptions, None
 
 
 def get_review_text(review):
@@ -202,7 +212,7 @@ def generate_topic_names(
     4. Global category assignment.
     """
 
-    model, labels, category_embeddings = (
+    model, st_util, labels, descriptions, category_embeddings = (
         get_topic_naming_resources()
     )
 
@@ -235,18 +245,40 @@ def generate_topic_names(
 
         topic_descriptions.append(description)
 
-    # Encode all topic descriptions together.
-    topic_embeddings = model.encode(
-        topic_descriptions,
-        convert_to_tensor=True,
-        normalize_embeddings=True
-    )
+    if model is not None and category_embeddings is not None:
+        # Encode all topic descriptions together.
+        topic_embeddings = model.encode(
+            topic_descriptions,
+            convert_to_tensor=True,
+            normalize_embeddings=True
+        )
 
-    # Calculate topic-to-category similarity.
-    similarity_matrix = util.cos_sim(
-        topic_embeddings,
-        category_embeddings
-    ).cpu().numpy()
+        # Calculate topic-to-category similarity.
+        similarity_matrix = st_util.cos_sim(
+            topic_embeddings,
+            category_embeddings
+        ).cpu().numpy()
+
+        similarity_threshold = SIMILARITY_THRESHOLD
+        max_reassignment_gap = MAX_REASSIGNMENT_GAP
+    else:
+        # Lightweight TF-IDF fallback for serverless environments (e.g., Vercel).
+        vectorizer = TfidfVectorizer(
+            stop_words="english",
+            ngram_range=(1, 2)
+        )
+        all_texts = descriptions + topic_descriptions
+        tfidf_matrix = vectorizer.fit_transform(all_texts)
+
+        category_vectors = tfidf_matrix[:len(descriptions)]
+        topic_vectors = tfidf_matrix[len(descriptions):]
+        similarity_matrix = cosine_similarity(
+            topic_vectors,
+            category_vectors
+        )
+
+        similarity_threshold = TFIDF_SIMILARITY_THRESHOLD
+        max_reassignment_gap = TFIDF_MAX_REASSIGNMENT_GAP
 
     # Find the globally optimal one-to-one assignment.
     topic_indices, category_indices = linear_sum_assignment(
@@ -282,9 +314,9 @@ def generate_topic_names(
         # Accept a different category only when its
         # semantic similarity remains reasonably close.
         if (
-            assigned_score >= SIMILARITY_THRESHOLD
+            assigned_score >= similarity_threshold
             and best_score - assigned_score
-            <= MAX_REASSIGNMENT_GAP
+            <= max_reassignment_gap
         ):
             selected_index = assigned_index
             selected_score = assigned_score
@@ -293,7 +325,7 @@ def generate_topic_names(
             selected_index = best_index
             selected_score = best_score
 
-        if selected_score < SIMILARITY_THRESHOLD:
+        if selected_score < similarity_threshold:
             topic_name = "Unclassified Theme"
         else:
             topic_name = labels[selected_index]
@@ -444,7 +476,8 @@ def analyze_reviews_with_lda(
             "topics": review_topics
         })
 
-    # Evaluate topic coherence.
+    # Evaluate topic coherence (processes=1 avoids multiprocessing.Pool
+    # failures in serverless environments without /dev/shm).
     coherence_model = CoherenceModel(
         model=lda_model,
         texts=[
@@ -452,7 +485,8 @@ def analyze_reviews_with_lda(
             for review in valid_processed_reviews
         ],
         dictionary=dictionary,
-        coherence="c_v"
+        coherence="c_v",
+        processes=1
     )
 
     coherence_score = coherence_model.get_coherence()

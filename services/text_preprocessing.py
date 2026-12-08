@@ -1,12 +1,50 @@
 
+import os
 import re
 import html
+from functools import lru_cache
 import nltk
 
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
 from nltk.tokenize import TreebankWordTokenizer
 from nltk.stem import WordNetLemmatizer
 from nltk.corpus import wordnet
+
+
+# --------------------------------------------------
+# NLTK DATA SETUP (SERVERLESS-SAFE)
+# --------------------------------------------------
+
+NLTK_TMP_DIR = "/tmp/nltk_data"
+
+
+@lru_cache(maxsize=1)
+def ensure_nltk_resources() -> bool:
+    """
+    Ensure required NLTK corpora/taggers are available.
+    Downloads into /tmp/nltk_data on read-only serverless filesystems.
+    """
+    if NLTK_TMP_DIR not in nltk.data.path:
+        nltk.data.path.append(NLTK_TMP_DIR)
+
+    required = [
+        ("taggers/averaged_perceptron_tagger_eng", "averaged_perceptron_tagger_eng"),
+        ("corpora/wordnet", "wordnet"),
+        ("corpora/omw-1.4", "omw-1.4"),
+    ]
+
+    all_ready = True
+    for resource_path, package_name in required:
+        try:
+            nltk.data.find(resource_path)
+        except LookupError:
+            try:
+                os.makedirs(NLTK_TMP_DIR, exist_ok=True)
+                nltk.download(package_name, download_dir=NLTK_TMP_DIR, quiet=True)
+            except Exception:
+                all_ready = False
+
+    return all_ready
 
 
 # --------------------------------------------------
@@ -77,15 +115,22 @@ def get_wordnet_pos(tag):
 
 
 def lemmatize_tokens(tokens: list) -> list:
+    if not tokens:
+        return []
 
-    tagged_tokens = nltk.pos_tag(tokens)
+    ensure_nltk_resources()
 
-    lemmatized_tokens = [
-        lemmatizer.lemmatize(word, get_wordnet_pos(tag))
-        for word, tag in tagged_tokens
-    ]
+    try:
+        tagged_tokens = nltk.pos_tag(tokens)
 
-    return lemmatized_tokens
+        lemmatized_tokens = [
+            lemmatizer.lemmatize(word, get_wordnet_pos(tag))
+            for word, tag in tagged_tokens
+        ]
+
+        return lemmatized_tokens
+    except LookupError:
+        return tokens
 
 
 # --------------------------------------------------
