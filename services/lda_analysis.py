@@ -1,10 +1,162 @@
 
+from functools import lru_cache
+
 from gensim.models import CoherenceModel
+from sentence_transformers import SentenceTransformer, util
 
 from services.text_preprocessing import preprocess_reviews_for_topics
 from services.word_analysis import get_word_frequencies
 from services.lda_model import train_lda
 
+
+# --------------------------------------------------
+# SEMANTIC TOPIC NAMING
+# --------------------------------------------------
+
+MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+
+TOPIC_CATEGORIES = {
+    "Action and Adventure": (
+        "action sequences, fights, stunts, adventure, "
+        "chases, battles and exciting events"
+    ),
+    "Crime and Mystery": (
+        "crime, criminals, detectives, investigations, "
+        "mysteries, murder and corruption"
+    ),
+    "Suspense and Thriller": (
+        "suspense, tension, psychological twists, "
+        "uncertainty, danger and unexpected revelations"
+    ),
+    "Family and Relationships": (
+        "family bonds, parents, children, relationships, "
+        "friendship and emotional connections"
+    ),
+    "Romance and Love": (
+        "romantic relationships, love, attraction, "
+        "marriage and emotional intimacy"
+    ),
+    "Comedy and Humor": (
+        "comedy, jokes, funny situations, humor, "
+        "laughter and entertaining moments"
+    ),
+    "Horror and Fear": (
+        "horror, fear, ghosts, monsters, supernatural events "
+        "and frightening experiences"
+    ),
+    "Science Fiction and Space": (
+        "space exploration, science, technology, aliens, "
+        "time travel, planets and futuristic worlds"
+    ),
+    "Fantasy and Imagination": (
+        "fantasy, magic, mythical creatures, imaginary worlds "
+        "and supernatural powers"
+    ),
+    "Drama and Emotions": (
+        "emotional struggles, personal conflicts, suffering, "
+        "life experiences and dramatic events"
+    ),
+    "Character Development": (
+        "characters, personalities, character growth, "
+        "motivations, decisions and personal transformation"
+    ),
+    "Story and Screenplay": (
+        "storytelling, plot, screenplay, narrative structure, "
+        "story progression and plot twists"
+    ),
+    "Acting and Performances": (
+        "acting, actors, performances, dialogue delivery, "
+        "cast, character portrayal and expressions"
+    ),
+    "Direction and Filmmaking": (
+        "director, filmmaking, creative direction, "
+        "cinematic storytelling and production"
+    ),
+    "Visuals and Cinematography": (
+        "cinematography, visuals, camera work, visual effects, "
+        "scenery, editing and soundtrack"
+    ),
+    "Social and Political Themes": (
+        "society, politics, social issues, inequality, "
+        "justice, discrimination and human rights"
+    ),
+    "War and History": (
+        "historical events, wars, soldiers, military conflicts, "
+        "historical figures and political history"
+    ),
+    "Humanity and Society": (
+        "human nature, mankind, society, moral questions, "
+        "human behavior and philosophical ideas"
+    ),
+    "General Audience Discussion": (
+        "general opinions, personal reactions, reviews "
+        "and miscellaneous audience discussions"
+    )
+}
+
+
+@lru_cache(maxsize=1)
+def get_topic_naming_resources():
+    """
+    Load the sentence transformer once and cache
+    the semantic embeddings of topic categories.
+    """
+    model = SentenceTransformer(MODEL_NAME)
+
+    labels = list(TOPIC_CATEGORIES.keys())
+    descriptions = list(TOPIC_CATEGORIES.values())
+
+    category_embeddings = model.encode(
+        descriptions,
+        convert_to_tensor=True,
+        normalize_embeddings=True
+    )
+
+    return model, labels, category_embeddings
+
+
+
+def generate_topic_name(topic_words):
+    model, labels, category_embeddings = get_topic_naming_resources()
+
+    keywords = [word for word, _ in topic_words]
+
+    topic_description = (
+        "The main themes and concepts discussed in movie reviews are: "
+        + ", ".join(keywords)
+    )
+
+    topic_embedding = model.encode(
+        topic_description,
+        convert_to_tensor=True,
+        normalize_embeddings=True
+    )
+
+    similarities = util.cos_sim(
+        topic_embedding,
+        category_embeddings
+    )[0]
+
+    best_index = int(similarities.argmax().item())
+    best_score = float(similarities[best_index].item())
+
+    threshold = 0.28
+
+    if best_score < threshold:
+        return {
+            "topic_name": "Unclassified Theme",
+            "similarity_score": round(best_score, 4)
+        }
+
+    return {
+        "topic_name": labels[best_index],
+        "similarity_score": round(best_score, 4)
+    }
+
+
+# --------------------------------------------------
+# LDA REVIEW ANALYSIS
+# --------------------------------------------------
 
 def analyze_reviews_with_lda(
     reviews,
@@ -12,7 +164,8 @@ def analyze_reviews_with_lda(
     passes=10,
     top_n_words=10
 ):
-    # Extract review text from the input records
+
+    # Extract review text
     review_texts = []
 
     for review in reviews:
@@ -28,7 +181,9 @@ def analyze_reviews_with_lda(
         review_texts.append(text)
 
     # Preprocess reviews
-    processed_reviews = preprocess_reviews_for_topics(review_texts)
+    processed_reviews = preprocess_reviews_for_topics(
+        review_texts
+    )
 
     valid_reviews = []
     valid_processed_reviews = []
@@ -56,21 +211,28 @@ def analyze_reviews_with_lda(
         passes=passes
     )
 
-    # Extract discovered topics
+    # Extract topics and dynamically name them
     topics = []
 
     for topic_id in range(num_topics):
+
         topic_words = lda_model.show_topic(
             topic_id,
             topn=top_n_words
         )
 
+        topic_naming = generate_topic_name(topic_words)
+
         topics.append({
             "topic_id": topic_id + 1,
+            "topic_name": topic_naming["topic_name"],
+            "similarity_score": topic_naming["similarity_score"],
             "words": [
                 {
                     "word": word,
-                    "probability": round(float(probability) * 100, 2)
+                    "probability": round(
+                        float(probability) * 100, 2
+                    )
                 }
                 for word, probability in topic_words
             ]
@@ -80,6 +242,7 @@ def analyze_reviews_with_lda(
     document_topics = []
 
     for index, bow in enumerate(corpus):
+
         topic_distribution = lda_model.get_document_topics(
             bow,
             minimum_probability=0
@@ -88,27 +251,33 @@ def analyze_reviews_with_lda(
         review_topics = [
             {
                 "topic_id": topic_id + 1,
-                "probability": round(float(probability) * 100, 2)
+                "probability": round(
+                    float(probability) * 100, 2
+                )
             }
             for topic_id, probability in topic_distribution
         ]
 
         original = valid_reviews[index]
 
-        document_topics.append({
-            "review_number": index + 1,
-            "original_review": (
+        if isinstance(original, dict):
+            original_text = (
                 original.get("content")
                 or original.get("review_text")
-                if isinstance(original, dict)
-                else original
+                or ""
+            )
+            sentiment = original.get("sentiment")
+        else:
+            original_text = original
+            sentiment = None
+
+        document_topics.append({
+            "review_number": index + 1,
+            "original_review": original_text,
+            "processed_text": (
+                valid_processed_reviews[index]["processed_text"]
             ),
-            "processed_text": valid_processed_reviews[index]["processed_text"],
-            "sentiment": (
-                original.get("sentiment")
-                if isinstance(original, dict)
-                else None
-            ),
+            "sentiment": sentiment,
             "topics": review_topics
         })
 

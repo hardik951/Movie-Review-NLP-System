@@ -1,6 +1,6 @@
 
 from fastapi import FastAPI, HTTPException, Query
-
+from fastapi.middleware.cors import CORSMiddleware
 from services.tmdb_service import (
     search_movie,
     get_movie_reviews,
@@ -16,7 +16,16 @@ app = FastAPI(
     description="Movie Review Analysis using NLP, LDA and LSI",
     version="1.0.0"
 )
-
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000"
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # --------------------------------------------------
 # HOME AND HEALTH

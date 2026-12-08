@@ -1,17 +1,32 @@
 
 import re
 import html
+import nltk
 
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
 from nltk.tokenize import TreebankWordTokenizer
+from nltk.stem import WordNetLemmatizer
+from nltk.corpus import wordnet
+
+
+# --------------------------------------------------
+# INITIALIZATION
+# --------------------------------------------------
 
 tokenizer = TreebankWordTokenizer()
+lemmatizer = WordNetLemmatizer()
 
 NEGATION_WORDS = {"no", "not", "nor", "never"}
+
 STOP_WORDS = set(ENGLISH_STOP_WORDS) - NEGATION_WORDS
 
 
+# --------------------------------------------------
+# TEXT CLEANING
+# --------------------------------------------------
+
 def clean_text(text: str) -> str:
+
     if not isinstance(text, str):
         return ""
 
@@ -25,7 +40,10 @@ def clean_text(text: str) -> str:
     return text
 
 
-# Words that do not contribute useful movie-topic information
+# --------------------------------------------------
+# TOPIC MODELING STOPWORDS
+# --------------------------------------------------
+
 TOPIC_STOP_WORDS = STOP_WORDS.union({
     "film", "films",
     "movie", "movies",
@@ -37,38 +55,97 @@ TOPIC_STOP_WORDS = STOP_WORDS.union({
 })
 
 
+# --------------------------------------------------
+# POS TAGGING AND LEMMATIZATION
+# --------------------------------------------------
+
+def get_wordnet_pos(tag):
+
+    if tag.startswith("J"):
+        return wordnet.ADJ
+
+    elif tag.startswith("V"):
+        return wordnet.VERB
+
+    elif tag.startswith("N"):
+        return wordnet.NOUN
+
+    elif tag.startswith("R"):
+        return wordnet.ADV
+
+    return wordnet.NOUN
+
+
+def lemmatize_tokens(tokens: list) -> list:
+
+    tagged_tokens = nltk.pos_tag(tokens)
+
+    lemmatized_tokens = [
+        lemmatizer.lemmatize(word, get_wordnet_pos(tag))
+        for word, tag in tagged_tokens
+    ]
+
+    return lemmatized_tokens
+
+
+# --------------------------------------------------
+# TOPIC MODELING PREPROCESSING
+# --------------------------------------------------
+
 def preprocess_for_topics(text: str) -> list:
+
     cleaned_text = clean_text(text)
+
     tokens = tokenizer.tokenize(cleaned_text)
 
     processed_tokens = []
 
     for word in tokens:
+
         # Remove contraction fragments
         if word.startswith("'"):
             continue
 
+        # Remove topic-specific stopwords
         if word in TOPIC_STOP_WORDS:
             continue
 
+        # Remove short words
         if len(word) <= 2:
             continue
 
         processed_tokens.append(word)
 
+    # Apply POS-aware lemmatization
+    processed_tokens = lemmatize_tokens(processed_tokens)
+
+    # Remove stopwords again after lemmatization
+    processed_tokens = [
+        word for word in processed_tokens
+        if word not in TOPIC_STOP_WORDS and len(word) > 2
+    ]
+
     return processed_tokens
 
 
+# --------------------------------------------------
+# PREPROCESS MULTIPLE REVIEWS FOR TOPIC MODELING
+# --------------------------------------------------
+
 def preprocess_reviews_for_topics(reviews: list) -> list:
+
     processed_reviews = []
 
     for review in reviews:
+
         if isinstance(review, dict):
+
             original_text = (
                 review.get("review_text")
                 or review.get("content")
                 or ""
             )
+
         else:
             original_text = review
 
@@ -82,8 +159,16 @@ def preprocess_reviews_for_topics(reviews: list) -> list:
 
     return processed_reviews
 
+
+# --------------------------------------------------
+# GENERAL TEXT PREPROCESSING
+# Used separately for sentiment-related tasks
+# --------------------------------------------------
+
 def preprocess_text(text: str) -> list:
+
     cleaned_text = clean_text(text)
+
     tokens = tokenizer.tokenize(cleaned_text)
 
     return [
@@ -93,18 +178,28 @@ def preprocess_text(text: str) -> list:
     ]
 
 
+# --------------------------------------------------
+# PREPROCESS MULTIPLE REVIEWS
+# --------------------------------------------------
+
 def preprocess_reviews(reviews: list) -> list:
+
     processed_reviews = []
 
     for review in reviews:
+
         if isinstance(review, dict):
+
             original_text = review.get("review_text", "")
+
             metadata = {
                 key: value
                 for key, value in review.items()
                 if key != "review_text"
             }
+
         else:
+
             original_text = review
             metadata = {}
 

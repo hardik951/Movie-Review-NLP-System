@@ -3,11 +3,8 @@ from gensim import corpora
 from gensim.models import LdaModel
 
 
-def train_lda(
-    processed_reviews,
-    num_topics=3,
-    passes=10
-):
+def train_lda(processed_reviews, num_topics=3, passes=10):
+
     documents = [
         review["processed_tokens"]
         for review in processed_reviews
@@ -21,18 +18,29 @@ def train_lda(
 
     dictionary = corpora.Dictionary(documents)
 
+    # Adaptive vocabulary filtering for small and large datasets
+    if len(documents) < 100:
+        no_below = 2
+        no_above = 0.8
+    else:
+        no_below = 5
+        no_above = 0.5
+
     dictionary.filter_extremes(
-        no_below=5,
-        no_above=0.5
+        no_below=no_below,
+        no_above=no_above
     )
+
+    if len(dictionary) == 0:
+        raise ValueError(
+            "Vocabulary is empty after filtering. "
+            "Try relaxing the vocabulary filtering thresholds."
+        )
 
     corpus = [
         dictionary.doc2bow(document)
         for document in documents
     ]
-
-    if len(dictionary) == 0:
-        raise ValueError("Vocabulary is empty after filtering.")
 
     lda_model = LdaModel(
         corpus=corpus,
