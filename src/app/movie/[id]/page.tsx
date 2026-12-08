@@ -1,7 +1,7 @@
 
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "/api";
@@ -50,7 +50,7 @@ type MovieDetails = {
   overview?: string;
 };
 
-export default function MovieAnalysisPage() {
+function MovieAnalysisContent() {
   const params = useParams();
   const router = useRouter();
   const movieId = params.id as string;
@@ -330,5 +330,19 @@ export default function MovieAnalysisPage() {
         )}
       </section>
     </main>
+  );
+}
+
+export default function MovieAnalysisPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="min-h-screen bg-[#0b0d12] text-white flex items-center justify-center">
+          <p className="text-gray-400">Loading movie analysis...</p>
+        </main>
+      }
+    >
+      <MovieAnalysisContent />
+    </Suspense>
   );
 }
