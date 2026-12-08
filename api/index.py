@@ -1,5 +1,12 @@
 
-from fastapi import FastAPI, HTTPException, Query
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from services.tmdb_service import (
     search_movie,
@@ -14,7 +21,9 @@ from services.lda_analysis import analyze_reviews_with_lda
 app = FastAPI(
     title="Movie Review NLP",
     description="Movie Review Analysis using NLP, LDA and LSI",
-    version="1.0.0"
+    version="1.0.0",
+    docs_url="/api/docs",
+    openapi_url="/api/openapi.json"
 )
 app.add_middleware(
     CORSMiddleware,
@@ -28,18 +37,20 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+router = APIRouter()
+
 # --------------------------------------------------
 # HOME AND HEALTH
 # --------------------------------------------------
 
-@app.get("/")
+@router.get("/")
 def home():
     return {
         "message": "Movie Review NLP API is running"
     }
 
 
-@app.get("/health")
+@router.get("/health")
 def health():
     return {"status": "healthy"}
 
@@ -48,7 +59,7 @@ def health():
 # TMDB MOVIE SEARCH
 # --------------------------------------------------
 
-@app.get("/movies/search")
+@router.get("/movies/search")
 def movie_search(
     query: str = Query(..., min_length=1)
 ):
@@ -66,7 +77,7 @@ def movie_search(
 # TMDB SINGLE-PAGE REVIEW RETRIEVAL
 # --------------------------------------------------
 
-@app.get("/movies/{movie_id}/reviews")
+@router.get("/movies/{movie_id}/reviews")
 def movie_reviews(
     movie_id: int,
     page: int = Query(1, ge=1)
@@ -85,7 +96,7 @@ def movie_reviews(
 # TMDB MULTI-PAGE LDA ANALYSIS
 # --------------------------------------------------
 
-@app.get("/movies/{movie_id}/lda-analysis")
+@router.get("/movies/{movie_id}/lda-analysis")
 def movie_lda_analysis(
     movie_id: int,
     max_pages: int = Query(10, ge=1, le=50),
@@ -142,7 +153,7 @@ def movie_lda_analysis(
 # CORNELL POLARITY DATASET - LDA ANALYSIS
 # --------------------------------------------------
 
-@app.get("/dataset/lda-analysis")
+@router.get("/dataset/lda-analysis")
 def dataset_lda_analysis(
     max_per_class: int = Query(1000, ge=10, le=1000),
     num_topics: int = Query(3, ge=2, le=10)
@@ -205,3 +216,7 @@ def dataset_lda_analysis(
             status_code=500,
             detail=f"Dataset LDA analysis failed: {str(e)}"
         )
+
+
+app.include_router(router, prefix="/api")
+app.include_router(router)
