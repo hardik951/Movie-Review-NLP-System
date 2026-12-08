@@ -3,6 +3,7 @@ from functools import lru_cache
 
 from gensim.models import CoherenceModel
 from sentence_transformers import SentenceTransformer, util
+from scipy.optimize import linear_sum_assignment
 
 from services.text_preprocessing import preprocess_reviews_for_topics
 from services.word_analysis import get_word_frequencies
@@ -14,6 +15,12 @@ from services.lda_model import train_lda
 # --------------------------------------------------
 
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+
+SIMILARITY_THRESHOLD = 0.28
+MAX_REASSIGNMENT_GAP = 0.08
+
+REPRESENTATIVE_REVIEW_COUNT = 3
+MAX_REVIEW_CHARS = 300
 
 TOPIC_CATEGORIES = {
     "Action and Adventure": (
@@ -98,8 +105,8 @@ TOPIC_CATEGORIES = {
 @lru_cache(maxsize=1)
 def get_topic_naming_resources():
     """
-    Load the sentence transformer once and cache
-    the semantic embeddings of topic categories.
+    Load Sentence Transformer once and cache
+    the embeddings of predefined topic categories.
     """
     model = SentenceTransformer(MODEL_NAME)
 
@@ -115,43 +122,191 @@ def get_topic_naming_resources():
     return model, labels, category_embeddings
 
 
+def get_review_text(review):
+    """
+    Extract original review text from a review object.
+    """
+    if isinstance(review, dict):
+        return (
+            review.get("content")
+            or review.get("review_text")
+            or ""
+        )
 
-def generate_topic_name(topic_words):
-    model, labels, category_embeddings = get_topic_naming_resources()
+    return review if isinstance(review, str) else ""
 
-    keywords = [word for word, _ in topic_words]
 
-    topic_description = (
-        "The main themes and concepts discussed in movie reviews are: "
-        + ", ".join(keywords)
+def get_representative_reviews(
+    topic_id,
+    corpus,
+    lda_model,
+    valid_reviews
+):
+    """
+    Select the most representative reviews for an LDA topic
+    using their document-topic probabilities.
+    """
+
+    topic_reviews = []
+
+    for index, bow in enumerate(corpus):
+
+        distribution = dict(
+            lda_model.get_document_topics(
+                bow,
+                minimum_probability=0
+            )
+        )
+
+        topic_probability = float(
+            distribution.get(topic_id, 0)
+        )
+
+        review_text = get_review_text(valid_reviews[index])
+
+        if review_text.strip():
+            topic_reviews.append(
+                (topic_probability, review_text)
+            )
+
+    # Highest topic probability first.
+    topic_reviews.sort(
+        key=lambda item: item[0],
+        reverse=True
     )
 
-    topic_embedding = model.encode(
-        topic_description,
+    selected_reviews = []
+
+    for probability, review_text in topic_reviews[
+        :REPRESENTATIVE_REVIEW_COUNT
+    ]:
+
+        selected_reviews.append(
+            review_text[:MAX_REVIEW_CHARS]
+        )
+
+    return selected_reviews
+
+
+def generate_topic_names(
+    topic_word_lists,
+    corpus,
+    lda_model,
+    valid_reviews
+):
+    """
+    Generate semantic topic names using:
+    1. LDA topic keywords.
+    2. Representative movie reviews.
+    3. Sentence Transformer embeddings.
+    4. Global category assignment.
+    """
+
+    model, labels, category_embeddings = (
+        get_topic_naming_resources()
+    )
+
+    topic_descriptions = []
+
+    # Construct semantic descriptions for every topic.
+    for topic_id, topic_words in enumerate(topic_word_lists):
+
+        keywords = [
+            word for word, _ in topic_words
+        ]
+
+        representative_reviews = get_representative_reviews(
+            topic_id,
+            corpus,
+            lda_model,
+            valid_reviews
+        )
+
+        review_context = " ".join(
+            representative_reviews
+        )
+
+        description = (
+            "Movie review topic keywords: "
+            + ", ".join(keywords)
+            + ". Representative movie review content: "
+            + review_context
+        )
+
+        topic_descriptions.append(description)
+
+    # Encode all topic descriptions together.
+    topic_embeddings = model.encode(
+        topic_descriptions,
         convert_to_tensor=True,
         normalize_embeddings=True
     )
 
-    similarities = util.cos_sim(
-        topic_embedding,
+    # Calculate topic-to-category similarity.
+    similarity_matrix = util.cos_sim(
+        topic_embeddings,
         category_embeddings
-    )[0]
+    ).cpu().numpy()
 
-    best_index = int(similarities.argmax().item())
-    best_score = float(similarities[best_index].item())
+    # Find the globally optimal one-to-one assignment.
+    topic_indices, category_indices = linear_sum_assignment(
+        -similarity_matrix
+    )
 
-    threshold = 0.28
-
-    if best_score < threshold:
-        return {
-            "topic_name": "Unclassified Theme",
-            "similarity_score": round(best_score, 4)
-        }
-
-    return {
-        "topic_name": labels[best_index],
-        "similarity_score": round(best_score, 4)
+    assigned_categories = {
+        topic_index: category_index
+        for topic_index, category_index
+        in zip(topic_indices, category_indices)
     }
+
+    results = []
+
+    for topic_index in range(len(topic_word_lists)):
+
+        similarities = similarity_matrix[topic_index]
+
+        # Individually best matching category.
+        best_index = int(similarities.argmax())
+        best_score = float(similarities[best_index])
+
+        # Globally assigned category.
+        assigned_index = assigned_categories.get(
+            topic_index,
+            best_index
+        )
+
+        assigned_score = float(
+            similarities[assigned_index]
+        )
+
+        # Accept a different category only when its
+        # semantic similarity remains reasonably close.
+        if (
+            assigned_score >= SIMILARITY_THRESHOLD
+            and best_score - assigned_score
+            <= MAX_REASSIGNMENT_GAP
+        ):
+            selected_index = assigned_index
+            selected_score = assigned_score
+
+        else:
+            selected_index = best_index
+            selected_score = best_score
+
+        if selected_score < SIMILARITY_THRESHOLD:
+            topic_name = "Unclassified Theme"
+        else:
+            topic_name = labels[selected_index]
+
+        results.append({
+            "topic_name": topic_name,
+            "similarity_score": round(
+                selected_score,
+                4
+            )
+        })
+
+    return results
 
 
 # --------------------------------------------------
@@ -165,22 +320,13 @@ def analyze_reviews_with_lda(
     top_n_words=10
 ):
 
-    # Extract review text
-    review_texts = []
+    # Extract review text.
+    review_texts = [
+        get_review_text(review)
+        for review in reviews
+    ]
 
-    for review in reviews:
-        if isinstance(review, dict):
-            text = (
-                review.get("content")
-                or review.get("review_text")
-                or ""
-            )
-        else:
-            text = review
-
-        review_texts.append(text)
-
-    # Preprocess reviews
+    # Preprocess reviews.
     processed_reviews = preprocess_reviews_for_topics(
         review_texts
     )
@@ -188,7 +334,11 @@ def analyze_reviews_with_lda(
     valid_reviews = []
     valid_processed_reviews = []
 
-    for original, processed in zip(reviews, processed_reviews):
+    for original, processed in zip(
+        reviews,
+        processed_reviews
+    ):
+
         if processed["processed_tokens"]:
             valid_reviews.append(original)
             valid_processed_reviews.append(processed)
@@ -198,21 +348,21 @@ def analyze_reviews_with_lda(
             f"At least {num_topics} non-empty reviews are required."
         )
 
-    # Word frequency analysis
+    # Word frequency analysis.
     word_frequencies = get_word_frequencies(
         valid_processed_reviews,
         top_n=20
     )
 
-    # Train LDA
+    # Train LDA.
     lda_model, corpus, dictionary = train_lda(
         valid_processed_reviews,
         num_topics=num_topics,
         passes=passes
     )
 
-    # Extract topics and dynamically name them
-    topics = []
+    # Extract all LDA topics.
+    raw_topics = []
 
     for topic_id in range(num_topics):
 
@@ -221,7 +371,22 @@ def analyze_reviews_with_lda(
             topn=top_n_words
         )
 
-        topic_naming = generate_topic_name(topic_words)
+        raw_topics.append(topic_words)
+
+    # Generate topic names using representative reviews.
+    topic_names = generate_topic_names(
+        raw_topics,
+        corpus,
+        lda_model,
+        valid_reviews
+    )
+
+    # Build final discovered topics.
+    topics = []
+
+    for topic_id, topic_words in enumerate(raw_topics):
+
+        topic_naming = topic_names[topic_id]
 
         topics.append({
             "topic_id": topic_id + 1,
@@ -231,14 +396,15 @@ def analyze_reviews_with_lda(
                 {
                     "word": word,
                     "probability": round(
-                        float(probability) * 100, 2
+                        float(probability) * 100,
+                        2
                     )
                 }
                 for word, probability in topic_words
             ]
         })
 
-    # Document-topic distributions
+    # Document-topic distributions.
     document_topics = []
 
     for index, bow in enumerate(corpus):
@@ -252,7 +418,8 @@ def analyze_reviews_with_lda(
             {
                 "topic_id": topic_id + 1,
                 "probability": round(
-                    float(probability) * 100, 2
+                    float(probability) * 100,
+                    2
                 )
             }
             for topic_id, probability in topic_distribution
@@ -260,15 +427,11 @@ def analyze_reviews_with_lda(
 
         original = valid_reviews[index]
 
+        original_text = get_review_text(original)
+
         if isinstance(original, dict):
-            original_text = (
-                original.get("content")
-                or original.get("review_text")
-                or ""
-            )
             sentiment = original.get("sentiment")
         else:
-            original_text = original
             sentiment = None
 
         document_topics.append({
@@ -281,7 +444,7 @@ def analyze_reviews_with_lda(
             "topics": review_topics
         })
 
-    # Evaluate topic coherence
+    # Evaluate topic coherence.
     coherence_model = CoherenceModel(
         model=lda_model,
         texts=[
